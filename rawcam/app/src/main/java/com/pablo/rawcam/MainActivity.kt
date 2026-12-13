@@ -83,6 +83,19 @@ class MainActivity : Activity() {
     private lateinit var panelContent: LinearLayout
     private lateinit var thumbnailView: ImageView
     private lateinit var focusRing: View
+    private lateinit var sunIcon: TextView
+    private lateinit var flashButton: TextView
+    private lateinit var chevronButton: TextView
+    private lateinit var controlsTray: LinearLayout
+    private lateinit var gridOverlay: GridOverlayView
+    private lateinit var gridButton: Button
+    private lateinit var modeRow: LinearLayout
+
+    // iOS-chrome state
+    private var rawEnabled = true
+    private var flashMode = 0 // 0 off, 1 on, 2 auto
+    private var lastBackLens: Lens? = null
+    private var focusVisibleUntil = 0L
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var cameraThread: HandlerThread? = null
@@ -131,10 +144,40 @@ class MainActivity : Activity() {
         panelContent = findViewById(R.id.panelContent)
         thumbnailView = findViewById(R.id.thumbnail)
         focusRing = findViewById(R.id.focusRing)
+        sunIcon = findViewById(R.id.sunIcon)
+        flashButton = findViewById(R.id.flashButton)
+        chevronButton = findViewById(R.id.chevronButton)
+        controlsTray = findViewById(R.id.controlsTray)
+        gridOverlay = findViewById(R.id.gridOverlay)
+        gridButton = findViewById(R.id.gridButton)
+        modeRow = findViewById(R.id.modeRow)
+        thumbnailView.clipToOutline = true
 
-        findViewById<Button>(R.id.shutterButton).setOnClickListener { takePhoto() }
+        val shutter = findViewById<Button>(R.id.shutterButton)
+        shutter.setOnClickListener { takePhoto() }
+        shutter.setOnTouchListener { v, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> v.animate().scaleX(0.9f).scaleY(0.9f)
+                    .setDuration(80).start()
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(120).start()
+            }
+            false
+        }
         findViewById<Button>(R.id.proButton).setOnClickListener { togglePanel("pro") }
         findViewById<Button>(R.id.pipelineButton).setOnClickListener { togglePanel("look") }
+        findViewById<TextView>(R.id.flipButton).setOnClickListener { flipCamera() }
+        flashButton.setOnClickListener { cycleFlash() }
+        chevronButton.setOnClickListener { toggleTray() }
+        rawBadge.setOnClickListener { toggleRaw() }
+        gridButton.setOnClickListener {
+            val show = gridOverlay.visibility != View.VISIBLE
+            gridOverlay.visibility = if (show) View.VISIBLE else View.GONE
+            gridButton.setTextColor(
+                getColor(if (show) R.color.accent else R.color.text_secondary)
+            )
+        }
+        buildModeCarousel()
         thumbnailView.setOnClickListener {
             val uri = lastPhotoUri ?: return@setOnClickListener
             val intent = Intent(Intent.ACTION_VIEW).apply {
@@ -148,9 +191,36 @@ class MainActivity : Activity() {
             }
         }
 
+        var downX = 0f
+        var downY = 0f
+        var lastDragY = 0f
+        var evAccumulator = 0f
         previewView.setOnTouchListener { _, event ->
-            if (event.action == MotionEvent.ACTION_UP) {
-                tapToFocus(event.x, event.y)
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.x
+                    downY = event.y
+                    lastDragY = event.y
+                    evAccumulator = 0f
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    // iOS: after tapping to focus, drag vertically for exposure.
+                    if (focusRing.visibility == View.VISIBLE && !proMode) {
+                        evAccumulator += (lastDragY - event.y)
+                        lastDragY = event.y
+                        val steps = (evAccumulator / dp(14)).toInt()
+                        if (steps != 0) {
+                            evAccumulator -= steps * dp(14)
+                            adjustEv(steps)
+                            focusVisibleUntil = System.currentTimeMillis() + 1600
+                        }
+                    }
+                }
+                MotionEvent.ACTION_UP -> {
+                    val moved = kotlin.math.abs(event.x - downX) +
+                        kotlin.math.abs(event.y - downY)
+                    if (moved < dp(24)) tapToFocus(event.x, event.y)
+                }
             }
             true
         }
@@ -289,28 +359,150 @@ class MainActivity : Activity() {
         }
     }
 
+    /** iOS zoom dots: .5 / 1× / 2 / 5 pills from focal length vs main lens. */
     private fun buildLensChips() {
         lensRow.removeAllViews()
-        for (lens in lenses) {
-            val chip = Button(this).apply {
-                text = lens.label
-                textSize = 12f
+        val backLenses = lenses.filter {
+            it.facing != CameraCharacteristics.LENS_FACING_FRONT
+        }
+        val mainFocal = backLenses.firstOrNull { it.physicalId == null }
+            ?.let { focalLength(it.characteristics) }
+            ?.takeIf { it > 0f }
+            ?: backLenses.map { focalLength(it.characteristics) }
+                .filter { it > 0f }.sorted().getOrNull(1)
+            ?: 0f
+        for (lens in backLenses) {
+            val selected = lens == currentLens
+            val focal = focalLength(lens.characteristics)
+            val ratio = if (mainFocal > 0f && focal > 0f) focal / mainFocal else 0f
+            val label = when {
+                ratio <= 0f -> lens.label
+                ratio < 0.95f -> String.format(Locale.US, ".%d", (ratio * 10).roundToInt())
+                ratio < 1.45f -> if (selected) "1×" else "1"
+                else -> {
+                    val r = ratio.roundToInt()
+                    if (selected) "${r}×" else "$r"
+                }
+            }
+            val size = dp(if (selected) 38 else 32)
+            val dot = TextView(this).apply {
+                text = label
+                textSize = if (selected) 13f else 11f
+                gravity = Gravity.CENTER
                 setTextColor(
-                    if (lens == currentLens) getColor(R.color.accent)
-                    else getColor(R.color.text_primary)
+                    getColor(if (selected) R.color.accent else R.color.text_secondary)
                 )
-                setBackgroundResource(R.drawable.bg_chip)
-                val lp = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
+                setBackgroundResource(
+                    if (selected) R.drawable.bg_zoom_pill_selected
+                    else R.drawable.bg_zoom_pill
                 )
-                lp.marginEnd = dp(8)
+                val lp = LinearLayout.LayoutParams(size, size)
+                lp.marginStart = dp(5)
+                lp.marginEnd = dp(5)
                 layoutParams = lp
                 setOnClickListener {
                     if (lens != currentLens) switchLens(lens)
                 }
             }
-            lensRow.addView(chip)
+            lensRow.addView(dot)
+        }
+    }
+
+    private fun flipCamera() {
+        val current = currentLens ?: return
+        if (current.facing == CameraCharacteristics.LENS_FACING_FRONT) {
+            val back = lastBackLens ?: lenses.firstOrNull {
+                it.facing != CameraCharacteristics.LENS_FACING_FRONT
+            }
+            if (back != null) switchLens(back)
+        } else {
+            lastBackLens = current
+            val front = lenses.firstOrNull {
+                it.facing == CameraCharacteristics.LENS_FACING_FRONT
+            }
+            if (front == null) toast("No front camera found") else switchLens(front)
+        }
+    }
+
+    // ------------------------------------------------------------ iOS chrome
+
+    private fun buildModeCarousel() {
+        modeRow.removeAllViews()
+        val modes = listOf("SLO-MO", "VIDEO", "PHOTO", "PORTRAIT", "PANO")
+        for (mode in modes) {
+            val selected = mode == "PHOTO"
+            val label = TextView(this).apply {
+                text = mode
+                textSize = 13f
+                letterSpacing = 0.04f
+                gravity = Gravity.CENTER
+                setTextColor(
+                    getColor(if (selected) R.color.accent else R.color.text_primary)
+                )
+                if (selected) setTypeface(typeface, android.graphics.Typeface.BOLD)
+                val lp = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.MATCH_PARENT
+                )
+                lp.marginStart = dp(14)
+                lp.marginEnd = dp(14)
+                layoutParams = lp
+                setOnClickListener {
+                    if (!selected) toast("$mode coming soon — PHOTO is live")
+                }
+            }
+            modeRow.addView(label)
+        }
+        // Center PHOTO like iOS.
+        modeRow.post {
+            val scroll = findViewById<android.widget.HorizontalScrollView>(R.id.modeScroll)
+            val photo = modeRow.getChildAt(2)
+            if (photo != null) {
+                scroll.scrollTo(
+                    photo.left + photo.width / 2 - scroll.width / 2, 0
+                )
+            }
+        }
+    }
+
+    private fun toggleTray() {
+        val show = controlsTray.visibility != View.VISIBLE
+        controlsTray.visibility = if (show) View.VISIBLE else View.GONE
+        chevronButton.text = if (show) "⌃" else "⌄"
+        if (!show) {
+            openPanel = null
+            controlPanel.visibility = View.GONE
+        }
+    }
+
+    private fun cycleFlash() {
+        flashMode = (flashMode + 1) % 3
+        flashButton.setTextColor(
+            getColor(if (flashMode == 0) R.color.text_secondary else R.color.accent)
+        )
+        toast(
+            when (flashMode) {
+                1 -> "Flash on"
+                2 -> "Flash auto"
+                else -> "Flash off"
+            }
+        )
+    }
+
+    private fun toggleRaw() {
+        rawEnabled = !rawEnabled
+        toast(if (rawEnabled) "RAW + JPG" else "JPG only")
+        closeCameraDeviceOnly()
+        openCamera()
+    }
+
+    private fun adjustEv(steps: Int) {
+        val range = currentLens?.characteristics
+            ?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE) ?: return
+        val next = (evCompensation + steps).coerceIn(range.lower, range.upper)
+        if (next != evCompensation) {
+            evCompensation = next
+            refreshPreview()
         }
     }
 
@@ -386,7 +578,7 @@ class MainActivity : Activity() {
         val rawSizes = map?.getOutputSizes(ImageFormat.RAW_SENSOR)?.toList().orEmpty()
         val capabilities = lens.characteristics
             .get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.toList().orEmpty()
-        rawSupportedOnLens = rawSizes.isNotEmpty() &&
+        rawSupportedOnLens = rawEnabled && rawSizes.isNotEmpty() &&
             capabilities.contains(
                 CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW
             )
@@ -450,8 +642,8 @@ class MainActivity : Activity() {
                 // Fall back to clean JPEG only and say so in the UI.
                 sessionHasRaw = false
                 mainHandler.post {
-                    rawBadge.text = "JPG ONLY · RAW UNSUPPORTED HERE"
                     toast("RAW stream refused on this lens — clean JPEG only")
+                    updateRawBadge()
                 }
                 createSessionInternal(device, lens, previewSurface, false) { }
             }
@@ -503,17 +695,25 @@ class MainActivity : Activity() {
 
     private fun updateRawBadge() {
         mainHandler.post {
-            rawBadge.text = when {
-                sessionHasRaw -> "RAW + JPG"
-                rawSupportedOnLens -> "RAW READY"
-                else -> "JPG ONLY · NO RAW ON THIS LENS"
-            }
+            val rawOn = sessionHasRaw || (rawEnabled && rawSupportedOnLens)
+            rawBadge.text = if (rawOn) "RAW" else "RAW OFF"
+            rawBadge.setTextColor(
+                getColor(if (rawOn) R.color.accent else R.color.text_secondary)
+            )
+            rawBadge.setBackgroundResource(
+                if (rawOn) R.drawable.bg_raw_pill else R.drawable.bg_raw_pill_off
+            )
             val lens = currentLens
             statusText.text = if (lens == null) "" else {
                 val mp = jpegReader?.let {
                     (it.width.toLong() * it.height / 1_000_000f)
                 } ?: 0f
-                String.format(Locale.US, "%.0fMP · no Samsung AI", mp)
+                val rawNote = when {
+                    sessionHasRaw -> "RAW + JPG"
+                    !rawEnabled -> "JPG only"
+                    else -> "JPG only · no RAW on this lens"
+                }
+                String.format(Locale.US, "%.0fMP · %s · no Samsung AI", mp, rawNote)
             }
         }
     }
@@ -612,6 +812,26 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun applyFlash(builder: CaptureRequest.Builder) {
+        val hasFlash = currentLens?.characteristics
+            ?.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+        if (!hasFlash || flashMode == 0) {
+            builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
+            return
+        }
+        if (proMode) {
+            // AE is manual; fire the flash directly.
+            builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_SINGLE)
+        } else {
+            builder.set(
+                CaptureRequest.CONTROL_AE_MODE,
+                if (flashMode == 1) CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH
+                else CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH
+            )
+            builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_SINGLE)
+        }
+    }
+
     private fun applyManualWhiteBalance(builder: CaptureRequest.Builder) {
         // Approximate Planckian gains: warm light needs blue gain, cool needs red.
         val t = manualKelvin.toFloat()
@@ -662,16 +882,29 @@ class MainActivity : Activity() {
         val sensorRect = lens.characteristics
             .get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
 
-        // Show the ring where he tapped.
-        val ringSize = dp(72)
+        // iOS yellow square reticle + sun beside it; drag vertically for EV.
+        val ringSize = dp(76)
         focusRing.layoutParams = (focusRing.layoutParams as android.widget.FrameLayout.LayoutParams)
             .apply {
                 leftMargin = (viewX - ringSize / 2).roundToInt()
                 topMargin = (viewY - ringSize / 2).roundToInt()
                 gravity = Gravity.TOP or Gravity.START
             }
+        sunIcon.layoutParams = (sunIcon.layoutParams as android.widget.FrameLayout.LayoutParams)
+            .apply {
+                leftMargin = (viewX + ringSize / 2 + dp(2)).roundToInt()
+                topMargin = (viewY - dp(15)).roundToInt()
+                gravity = Gravity.TOP or Gravity.START
+            }
         focusRing.visibility = View.VISIBLE
-        mainHandler.postDelayed({ focusRing.visibility = View.GONE }, 900)
+        sunIcon.visibility = View.VISIBLE
+        focusVisibleUntil = System.currentTimeMillis() + 1600
+        mainHandler.postDelayed({
+            if (System.currentTimeMillis() >= focusVisibleUntil) {
+                focusRing.visibility = View.GONE
+                sunIcon.visibility = View.GONE
+            }
+        }, 1700)
 
         if (proMode) return // manual focus in Pro mode
 
@@ -734,6 +967,7 @@ class MainActivity : Activity() {
             if (sessionHasRaw) rawReader?.surface?.let { builder.addTarget(it) }
             applyCleanProcessing(builder)
             applyExposureAndFocus(builder)
+            applyFlash(builder)
             builder.set(CaptureRequest.JPEG_QUALITY, 100.toByte())
             builder.set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation())
             session.capture(builder.build(), object : CameraCaptureSession.CaptureCallback() {

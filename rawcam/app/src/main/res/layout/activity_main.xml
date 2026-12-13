@@ -1,87 +1,234 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- iPhone Camera-style chrome: pure black bars top/bottom, letterboxed
+     preview between them, controls tray under the top bar. -->
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@color/bg">
-
-    <TextureView
-        android:id="@+id/preview"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent" />
-
-    <View
-        android:id="@+id/focusRing"
-        android:layout_width="72dp"
-        android:layout_height="72dp"
-        android:background="@drawable/bg_focus_ring"
-        android:visibility="gone" />
+    android:background="#000000">
 
     <LinearLayout
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_gravity="top"
-        android:orientation="vertical"
-        android:paddingStart="14dp"
-        android:paddingTop="42dp"
-        android:paddingEnd="14dp">
+        android:layout_height="match_parent"
+        android:orientation="vertical">
 
+        <!-- Top black bar: flash · chevron · RAW pill -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:gravity="center_vertical"
-            android:orientation="horizontal">
+            android:background="#000000"
+            android:orientation="vertical"
+            android:paddingTop="44dp"
+            android:paddingBottom="8dp">
 
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:letterSpacing="0.18"
-                android:text="RAWCAM"
-                android:textColor="@color/text_primary"
-                android:textSize="15sp"
-                android:textStyle="bold" />
+            <FrameLayout
+                android:layout_width="match_parent"
+                android:layout_height="40dp">
 
-            <TextView
-                android:id="@+id/rawBadge"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="10dp"
-                android:background="@drawable/bg_chip"
-                android:paddingStart="10dp"
-                android:paddingTop="4dp"
-                android:paddingEnd="10dp"
-                android:paddingBottom="4dp"
-                android:text="RAW + JPG"
-                android:textColor="@color/accent"
-                android:textSize="11sp"
-                android:textStyle="bold" />
+                <TextView
+                    android:id="@+id/flashButton"
+                    android:layout_width="56dp"
+                    android:layout_height="40dp"
+                    android:layout_gravity="start|center_vertical"
+                    android:contentDescription="Flash"
+                    android:gravity="center"
+                    android:text="⚡"
+                    android:textColor="#8E8E93"
+                    android:textSize="19sp" />
 
-            <Space
-                android:layout_width="0dp"
-                android:layout_height="1dp"
-                android:layout_weight="1" />
+                <TextView
+                    android:id="@+id/chevronButton"
+                    android:layout_width="64dp"
+                    android:layout_height="40dp"
+                    android:layout_gravity="center"
+                    android:contentDescription="Camera controls"
+                    android:gravity="center"
+                    android:text="⌄"
+                    android:textColor="#FFFFFF"
+                    android:textSize="24sp" />
+
+                <TextView
+                    android:id="@+id/rawBadge"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="end|center_vertical"
+                    android:layout_marginEnd="16dp"
+                    android:background="@drawable/bg_raw_pill"
+                    android:contentDescription="Toggle RAW capture"
+                    android:paddingStart="10dp"
+                    android:paddingTop="3dp"
+                    android:paddingEnd="10dp"
+                    android:paddingBottom="3dp"
+                    android:text="RAW"
+                    android:textColor="#FFD60A"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+            </FrameLayout>
 
             <TextView
                 android:id="@+id/statusText"
-                android:layout_width="wrap_content"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:textColor="@color/text_secondary"
+                android:gravity="center"
+                android:textColor="#8E8E93"
                 android:textSize="11sp" />
         </LinearLayout>
 
-        <HorizontalScrollView
+        <!-- Letterboxed preview -->
+        <FrameLayout
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:background="#000000">
+
+            <TextureView
+                android:id="@+id/preview"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent" />
+
+            <com.pablo.rawcam.GridOverlayView
+                android:id="@+id/gridOverlay"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:visibility="gone" />
+
+            <View
+                android:id="@+id/focusRing"
+                android:layout_width="76dp"
+                android:layout_height="76dp"
+                android:background="@drawable/bg_focus_ring"
+                android:visibility="gone" />
+
+            <TextView
+                android:id="@+id/sunIcon"
+                android:layout_width="30dp"
+                android:layout_height="30dp"
+                android:gravity="center"
+                android:text="☀"
+                android:textColor="#FFD60A"
+                android:textSize="17sp"
+                android:visibility="gone" />
+
+            <!-- Controls tray (chevron): PRO / LOOK / GRID, iOS-style -->
+            <LinearLayout
+                android:id="@+id/controlsTray"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_gravity="top"
+                android:background="@drawable/bg_tray"
+                android:gravity="center"
+                android:orientation="horizontal"
+                android:paddingTop="10dp"
+                android:paddingBottom="10dp"
+                android:visibility="gone">
+
+                <Button
+                    android:id="@+id/proButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="36dp"
+                    android:background="@drawable/bg_chip"
+                    android:minWidth="76dp"
+                    android:text="PRO"
+                    android:textColor="#FFFFFF"
+                    android:textSize="13sp" />
+
+                <Button
+                    android:id="@+id/pipelineButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="36dp"
+                    android:layout_marginStart="12dp"
+                    android:background="@drawable/bg_chip"
+                    android:minWidth="76dp"
+                    android:text="LOOK"
+                    android:textColor="#FFFFFF"
+                    android:textSize="13sp" />
+
+                <Button
+                    android:id="@+id/gridButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="36dp"
+                    android:layout_marginStart="12dp"
+                    android:background="@drawable/bg_chip"
+                    android:minWidth="76dp"
+                    android:text="GRID"
+                    android:textColor="#8E8E93"
+                    android:textSize="13sp" />
+            </LinearLayout>
+        </FrameLayout>
+
+        <!-- Bottom black chrome: zoom dots, mode carousel, shutter bar -->
+        <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
-            android:scrollbars="none">
+            android:background="#000000"
+            android:orientation="vertical"
+            android:paddingTop="14dp"
+            android:paddingBottom="26dp">
 
             <LinearLayout
                 android:id="@+id/lensRow"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
+                android:layout_width="match_parent"
+                android:layout_height="40dp"
+                android:gravity="center"
                 android:orientation="horizontal" />
-        </HorizontalScrollView>
+
+            <HorizontalScrollView
+                android:id="@+id/modeScroll"
+                android:layout_width="match_parent"
+                android:layout_height="44dp"
+                android:layout_marginTop="6dp"
+                android:scrollbars="none">
+
+                <LinearLayout
+                    android:id="@+id/modeRow"
+                    android:layout_width="wrap_content"
+                    android:layout_height="match_parent"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingStart="24dp"
+                    android:paddingEnd="24dp" />
+            </HorizontalScrollView>
+
+            <FrameLayout
+                android:layout_width="match_parent"
+                android:layout_height="84dp"
+                android:layout_marginTop="8dp">
+
+                <ImageView
+                    android:id="@+id/thumbnail"
+                    android:layout_width="48dp"
+                    android:layout_height="48dp"
+                    android:layout_gravity="start|center_vertical"
+                    android:layout_marginStart="28dp"
+                    android:background="@drawable/bg_thumbnail"
+                    android:contentDescription="Last photo"
+                    android:scaleType="centerCrop" />
+
+                <Button
+                    android:id="@+id/shutterButton"
+                    android:layout_width="72dp"
+                    android:layout_height="72dp"
+                    android:layout_gravity="center"
+                    android:background="@drawable/bg_shutter"
+                    android:contentDescription="Take photo"
+                    android:text="" />
+
+                <TextView
+                    android:id="@+id/flipButton"
+                    android:layout_width="48dp"
+                    android:layout_height="48dp"
+                    android:layout_gravity="end|center_vertical"
+                    android:layout_marginEnd="28dp"
+                    android:background="@drawable/bg_flip"
+                    android:contentDescription="Flip camera"
+                    android:gravity="center"
+                    android:text="⟳"
+                    android:textColor="#FFFFFF"
+                    android:textSize="24sp" />
+            </FrameLayout>
+        </LinearLayout>
     </LinearLayout>
 
+    <!-- PRO / LOOK panel floats above the bottom chrome -->
     <ScrollView
         android:id="@+id/controlPanel"
         android:layout_width="match_parent"
@@ -89,7 +236,7 @@
         android:layout_gravity="bottom"
         android:layout_marginStart="12dp"
         android:layout_marginEnd="12dp"
-        android:layout_marginBottom="118dp"
+        android:layout_marginBottom="238dp"
         android:background="@drawable/bg_panel"
         android:padding="16dp"
         android:visibility="gone">
@@ -105,7 +252,7 @@
                 android:layout_height="wrap_content"
                 android:letterSpacing="0.14"
                 android:text="iPHONE PIPELINE"
-                android:textColor="@color/text_primary"
+                android:textColor="#FFFFFF"
                 android:textSize="13sp"
                 android:textStyle="bold" />
 
@@ -117,69 +264,5 @@
                 android:orientation="vertical" />
         </LinearLayout>
     </ScrollView>
-
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_gravity="bottom"
-        android:gravity="center_vertical"
-        android:orientation="horizontal"
-        android:paddingStart="18dp"
-        android:paddingTop="10dp"
-        android:paddingEnd="18dp"
-        android:paddingBottom="30dp">
-
-        <ImageView
-            android:id="@+id/thumbnail"
-            android:layout_width="52dp"
-            android:layout_height="52dp"
-            android:background="@drawable/bg_chip"
-            android:contentDescription="Last photo"
-            android:padding="3dp"
-            android:scaleType="centerCrop" />
-
-        <Space
-            android:layout_width="0dp"
-            android:layout_height="1dp"
-            android:layout_weight="1" />
-
-        <Button
-            android:id="@+id/shutterButton"
-            android:layout_width="76dp"
-            android:layout_height="76dp"
-            android:background="@drawable/bg_shutter"
-            android:contentDescription="Take photo"
-            android:text="" />
-
-        <Space
-            android:layout_width="0dp"
-            android:layout_height="1dp"
-            android:layout_weight="1" />
-
-        <LinearLayout
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:orientation="vertical">
-
-            <Button
-                android:id="@+id/proButton"
-                android:layout_width="64dp"
-                android:layout_height="36dp"
-                android:background="@drawable/bg_chip"
-                android:text="PRO"
-                android:textColor="@color/text_primary"
-                android:textSize="12sp" />
-
-            <Button
-                android:id="@+id/pipelineButton"
-                android:layout_width="64dp"
-                android:layout_height="36dp"
-                android:layout_marginTop="8dp"
-                android:background="@drawable/bg_chip"
-                android:text="LOOK"
-                android:textColor="@color/text_primary"
-                android:textSize="12sp" />
-        </LinearLayout>
-    </LinearLayout>
 
 </FrameLayout>

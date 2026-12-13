@@ -23,6 +23,17 @@ the result with a clean iPhone-style pipeline instead.
 Both files land in **Pictures/RawCam** with matching names
 (`RawCam_20261213_131500.dng` / `.jpg`).
 
+## Interface
+
+iPhone Camera-style chrome: black bars with letterboxed preview, flash /
+controls chevron / RAW pill on top, zoom dots (.5 / 1× / 2 / 5) and a
+SLO-MO · VIDEO · PHOTO · PORTRAIT · PANO mode carousel above the ring
+shutter (only PHOTO is live; other modes toast "coming soon"), thumbnail
+bottom-left, flip camera bottom-right, yellow tap-to-focus square with
+drag-for-exposure. The chevron opens a tray with PRO, LOOK (pipeline
+sliders), and a rule-of-thirds GRID toggle. The RAW pill toggles DNG
+capture on/off.
+
 ## Features
 
 - Lens selector: every back lens Camera2 exposes (including physical

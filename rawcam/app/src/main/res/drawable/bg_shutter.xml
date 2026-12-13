@@ -3,18 +3,12 @@
     <item>
         <shape android:shape="oval">
             <solid android:color="#00000000" />
-            <stroke
-                android:width="4dp"
-                android:color="#F5F7F8" />
+            <stroke android:width="4dp" android:color="#FFFFFF" />
         </shape>
     </item>
-    <item
-        android:bottom="7dp"
-        android:left="7dp"
-        android:right="7dp"
-        android:top="7dp">
+    <item android:bottom="6dp" android:left="6dp" android:right="6dp" android:top="6dp">
         <shape android:shape="oval">
-            <solid android:color="#F5F7F8" />
+            <solid android:color="#FFFFFF" />
         </shape>
     </item>
 </layer-list>
