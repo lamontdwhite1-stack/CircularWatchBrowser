@@ -25,7 +25,33 @@ object MediaStoreSaver {
             ?: return null
         return try {
             val out = resolver.openOutputStream(uri) ?: throw IllegalStateException("No stream")
-            out.use { bitmap.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+            out.use { bitmap.compress(Bitmap.CompressFormat.JPEG, 97, it) }
+            markReady(context, uri)
+            uri
+        } catch (e: Exception) {
+            resolver.delete(uri, null, null)
+            null
+        }
+    }
+
+    /**
+     * Saves camera JPEG bytes untouched. Full-res safety net: if a 50MP+
+     * frame cannot be decoded/graded in memory, the original full-resolution
+     * file still lands in the gallery instead of losing the shot.
+     */
+    fun saveJpegBytes(context: Context, bytes: ByteArray, baseName: String): Uri? {
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, "$baseName.jpg")
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.RELATIVE_PATH, RELATIVE_PATH)
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+        val resolver = context.contentResolver
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: return null
+        return try {
+            val out = resolver.openOutputStream(uri) ?: throw IllegalStateException("No stream")
+            out.use { it.write(bytes) }
             markReady(context, uri)
             uri
         } catch (e: Exception) {

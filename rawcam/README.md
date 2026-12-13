@@ -26,16 +26,29 @@ Both files land in **Pictures/RawCam** with matching names
 ## Interface
 
 iPhone Camera-style chrome: black bars with letterboxed preview, flash /
-controls chevron / RAW pill on top, zoom dots (.5 / 1× / 2 / 5) and a
+controls chevron / resolution + RAW pills on top, zoom dots (.5 / 1× / 2 / 5) and a
 SLO-MO · VIDEO · PHOTO · PORTRAIT · PANO mode carousel above the ring
 shutter (only PHOTO is live; other modes toast "coming soon"), thumbnail
 bottom-left, flip camera bottom-right, yellow tap-to-focus square with
 drag-for-exposure. The chevron opens a tray with PRO, LOOK (pipeline
 sliders), and a rule-of-thirds GRID toggle. The RAW pill toggles DNG
-capture on/off.
+capture on/off. The resolution pill (iOS 48MP-style) shows the megapixels
+the current session will actually capture — e.g. `50MP` — and toggles
+full-sensor vs standard (binned) resolution; full is the default and the
+choice persists. The status line always spells out lens, MP, and RAW
+state, including when the HAL refused a full-res stream combo and RawCam
+stepped down.
 
 ## Features
 
+- **Full hardware resolution**: largest JPEG + RAW sizes each lens exposes,
+  discovered via `getHighResolutionOutputSizes` and (API 31+) the
+  maximum-resolution stream map — the 50MP-class sensor size Samsung hides
+  from the standard map. If the HAL refuses the full-res stream combo,
+  RawCam steps down (full JPG + standard RAW → standard both → JPG only)
+  and says so; it never silently claims megapixels it didn't get. The GPU
+  grade tiles at ~12MP per pass so 50MP frames don't OOM.
+- Optical stabilization on where the lens has it; JPEG quality 100
 - Lens selector: every back lens Camera2 exposes (including physical
   ultrawide/tele behind Samsung's logical multi-camera, forced via
   `OutputConfiguration.setPhysicalCameraId`) plus selfie
@@ -82,6 +95,11 @@ top keep working. This is sideloading — nothing goes near the Play Store.
 
 ## Honest v1 limits
 
+- **Full-res RAW is not guaranteed by standard APIs.** Samsung can gate
+  full-resolution RAW behind Expert RAW / vendor extensions; if the HAL
+  only exposes the binned RAW size (or refuses the full-res combo), RawCam
+  uses the largest size it can actually get and the pill/status line show
+  the real number.
 - **RAW depends on the lens.** Samsung exposes `RAW_SENSOR` on the main
   lens of most flagships; ultrawide/tele/selfie often don't. RawCam detects
   this per lens, falls back to clean JPEG only, and says so on the badge

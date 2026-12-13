@@ -46,22 +46,45 @@
                     android:textColor="#FFFFFF"
                     android:textSize="24sp" />
 
-                <TextView
-                    android:id="@+id/rawBadge"
+                <!-- iOS-style pills: resolution (48MP-style) + RAW -->
+                <LinearLayout
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_gravity="end|center_vertical"
                     android:layout_marginEnd="16dp"
-                    android:background="@drawable/bg_raw_pill"
-                    android:contentDescription="Toggle RAW capture"
-                    android:paddingStart="10dp"
-                    android:paddingTop="3dp"
-                    android:paddingEnd="10dp"
-                    android:paddingBottom="3dp"
-                    android:text="RAW"
-                    android:textColor="#FFD60A"
-                    android:textSize="12sp"
-                    android:textStyle="bold" />
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:id="@+id/resPill"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:background="@drawable/bg_raw_pill"
+                        android:contentDescription="Toggle full resolution"
+                        android:paddingStart="10dp"
+                        android:paddingTop="3dp"
+                        android:paddingEnd="10dp"
+                        android:paddingBottom="3dp"
+                        android:text="50MP"
+                        android:textColor="#FFD60A"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/rawBadge"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:background="@drawable/bg_raw_pill"
+                        android:contentDescription="Toggle RAW capture"
+                        android:paddingStart="10dp"
+                        android:paddingTop="3dp"
+                        android:paddingEnd="10dp"
+                        android:paddingBottom="3dp"
+                        android:text="RAW"
+                        android:textColor="#FFD60A"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
             </FrameLayout>
 
             <TextView

@@ -1,6 +1,8 @@
 package com.pablo.rawcam
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Rect
 import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.EGLContext
@@ -206,8 +208,89 @@ void main() {
         }
     }
 
+    /**
+     * Grades at full photo resolution, tiling when the frame is too big for
+     * one texture / one readback. A 50MP frame is ~200MB as ARGB and can
+     * exceed GL_MAX_TEXTURE_SIZE on some GPUs; tiles cap texture, FBO and
+     * readback memory at ~12MP each while the output stays full-res.
+     * Tiles carry a 2px overlap so the shader's 3x3 neighborhood is exact
+     * at seams; only the non-overlap center is composited.
+     */
     private fun render(source: Bitmap, s: PipelineSettings, width: Int, height: Int): Bitmap? {
         val program = buildProgram() ?: return null
+        try {
+            val maxTex = IntArray(1)
+            GLES30.glGetIntegerv(GLES30.GL_MAX_TEXTURE_SIZE, maxTex, 0)
+            val texLimit = if (maxTex[0] > 0) maxTex[0] else 4096
+
+            // Tile size: within texture limits, ~12MP max per tile.
+            var tileW = minOf(width, texLimit, 8192)
+            var tileH = minOf(height, texLimit)
+            val maxTilePixels = 12_000_000L
+            while (tileW.toLong() * tileH > maxTilePixels && tileH > 256) {
+                tileH /= 2
+            }
+            while (tileW.toLong() * tileH > maxTilePixels && tileW > 256) {
+                tileW /= 2
+            }
+
+            val out = try {
+                Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            } catch (_: OutOfMemoryError) {
+                return null
+            }
+            val canvas = Canvas(out)
+            val overlap = 2
+            var y = 0
+            while (y < height) {
+                val h = minOf(tileH, height - y)
+                var x = 0
+                while (x < width) {
+                    val w = minOf(tileW, width - x)
+                    val srcLeft = maxOf(0, x - overlap)
+                    val srcTop = maxOf(0, y - overlap)
+                    val srcRight = minOf(width, x + w + overlap)
+                    val srcBottom = minOf(height, y + h + overlap)
+                    val tile = renderTile(
+                        source, program, s,
+                        srcLeft, srcTop, srcRight - srcLeft, srcBottom - srcTop
+                    ) ?: run {
+                        out.recycle()
+                        return null
+                    }
+                    // Composite only this tile's non-overlap center.
+                    val srcRect = Rect(
+                        x - srcLeft, y - srcTop,
+                        x - srcLeft + w, y - srcTop + h
+                    )
+                    val dstRect = Rect(x, y, x + w, y + h)
+                    canvas.drawBitmap(tile, srcRect, dstRect, null)
+                    tile.recycle()
+                    x += w
+                }
+                y += h
+            }
+            return out
+        } finally {
+            GLES30.glDeleteProgram(program)
+        }
+    }
+
+    /** Renders one (possibly overlapped) region of [source] through the shader. */
+    private fun renderTile(
+        source: Bitmap,
+        program: Int,
+        s: PipelineSettings,
+        left: Int,
+        top: Int,
+        width: Int,
+        height: Int
+    ): Bitmap? {
+        val region = try {
+            Bitmap.createBitmap(source, left, top, width, height)
+        } catch (_: OutOfMemoryError) {
+            return null
+        }
 
         val textures = IntArray(2)
         GLES30.glGenTextures(2, textures, 0)
@@ -218,7 +301,7 @@ void main() {
         val fbo = framebuffers[0]
 
         try {
-            // Input texture from the captured bitmap.
+            // Input texture from the tile bitmap.
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, inputTex)
             GLES30.glTexParameteri(
                 GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR
@@ -232,9 +315,10 @@ void main() {
             GLES30.glTexParameteri(
                 GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE
             )
-            GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, source, 0)
+            GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, region, 0)
+            if (GLES30.glGetError() != GLES30.GL_NO_ERROR) return null
 
-            // Output texture + FBO at full photo resolution.
+            // Output texture + FBO at tile resolution.
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, outputTex)
             GLES30.glTexParameteri(
                 GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR
@@ -246,6 +330,7 @@ void main() {
                 GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, width, height, 0,
                 GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null
             )
+            if (GLES30.glGetError() != GLES30.GL_NO_ERROR) return null
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo)
             GLES30.glFramebufferTexture2D(
                 GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
@@ -261,6 +346,7 @@ void main() {
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, inputTex)
             GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uCameraTex"), 0)
+            // Texel size in tile-texture UV space = one real pixel step.
             GLES30.glUniform2f(
                 GLES30.glGetUniformLocation(program, "uTexelSize"),
                 1f / width, 1f / height
@@ -305,33 +391,45 @@ void main() {
             GLES30.glDisableVertexAttribArray(0)
             GLES30.glFinish()
 
-            // Read back. GL rows come bottom-first, so flip into the bitmap.
+            // Read back, flipping GL's bottom-first rows in place (one
+            // buffer, not two — matters at 50MP).
             val pixels = ByteBuffer.allocateDirect(width * height * 4)
                 .order(ByteOrder.nativeOrder())
             GLES30.glReadPixels(
                 0, 0, width, height, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, pixels
             )
             if (GLES30.glGetError() != GLES30.GL_NO_ERROR) return null
-
             val rowBytes = width * 4
-            val flipped = ByteBuffer.allocateDirect(width * height * 4)
-                .order(ByteOrder.nativeOrder())
-            val row = ByteArray(rowBytes)
-            for (y in 0 until height) {
-                pixels.position((height - 1 - y) * rowBytes)
-                pixels.get(row)
-                flipped.put(row)
+            val topRow = ByteArray(rowBytes)
+            val bottomRow = ByteArray(rowBytes)
+            for (row in 0 until height / 2) {
+                val topOffset = row * rowBytes
+                val bottomOffset = (height - 1 - row) * rowBytes
+                pixels.position(topOffset)
+                pixels.get(topRow)
+                pixels.position(bottomOffset)
+                pixels.get(bottomRow)
+                pixels.position(topOffset)
+                pixels.put(bottomRow)
+                pixels.position(bottomOffset)
+                pixels.put(topRow)
             }
-            flipped.position(0)
+            pixels.position(0)
 
-            val out = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-            out.copyPixelsFromBuffer(flipped)
+            val out = try {
+                Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            } catch (_: OutOfMemoryError) {
+                return null
+            }
+            out.copyPixelsFromBuffer(pixels)
             return out
         } finally {
+            // createBitmap may return the source itself for a full-frame
+            // tile; never recycle the caller's bitmap.
+            if (region !== source) region.recycle()
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
             GLES30.glDeleteFramebuffers(1, framebuffers, 0)
             GLES30.glDeleteTextures(2, textures, 0)
-            GLES30.glDeleteProgram(program)
         }
     }
 

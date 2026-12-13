@@ -25,10 +25,12 @@ import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.RggbChannelVector
 import android.hardware.camera2.params.SessionConfiguration
+import android.hardware.camera2.params.StreamConfigurationMap
 import android.media.ExifInterface
 import android.media.Image
 import android.media.ImageReader
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
@@ -77,6 +79,7 @@ class MainActivity : Activity() {
     private lateinit var previewView: TextureView
     private lateinit var lensRow: LinearLayout
     private lateinit var rawBadge: TextView
+    private lateinit var resPill: TextView
     private lateinit var statusText: TextView
     private lateinit var controlPanel: ScrollView
     private lateinit var panelTitle: TextView
@@ -93,6 +96,8 @@ class MainActivity : Activity() {
 
     // iOS-chrome state
     private var rawEnabled = true
+    // Full sensor resolution (50MP-class) on by default: use all the hardware.
+    private var fullResEnabled = true
     private var flashMode = 0 // 0 off, 1 on, 2 auto
     private var lastBackLens: Lens? = null
     private var focusVisibleUntil = 0L
@@ -109,6 +114,19 @@ class MainActivity : Activity() {
     private var rawReader: ImageReader? = null
     private var rawSupportedOnLens = false
     private var sessionHasRaw = false
+
+    /** One rung of the capture-size fallback ladder. */
+    private data class CaptureAttempt(
+        val jpegSize: Size,
+        val rawSize: Size?,
+        val note: String
+    )
+
+    private var captureAttempts: List<CaptureAttempt> = emptyList()
+    private var attemptIndex = 0
+    private var sessionJpegSize: Size? = null
+    private var sessionRawSize: Size? = null
+    private var sessionNote = ""
 
     private var lenses: List<Lens> = emptyList()
     private var currentLens: Lens? = null
@@ -134,10 +152,13 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
         pipeline = PipelineSettings.load(this)
+        fullResEnabled = getSharedPreferences(PREFS, MODE_PRIVATE)
+            .getBoolean(KEY_FULL_RES, true)
 
         previewView = findViewById(R.id.preview)
         lensRow = findViewById(R.id.lensRow)
         rawBadge = findViewById(R.id.rawBadge)
+        resPill = findViewById(R.id.resPill)
         statusText = findViewById(R.id.statusText)
         controlPanel = findViewById(R.id.controlPanel)
         panelTitle = findViewById(R.id.panelTitle)
@@ -170,6 +191,7 @@ class MainActivity : Activity() {
         flashButton.setOnClickListener { cycleFlash() }
         chevronButton.setOnClickListener { toggleTray() }
         rawBadge.setOnClickListener { toggleRaw() }
+        resPill.setOnClickListener { toggleFullRes() }
         gridButton.setOnClickListener {
             val show = gridOverlay.visibility != View.VISIBLE
             gridOverlay.visibility = if (show) View.VISIBLE else View.GONE
@@ -496,6 +518,15 @@ class MainActivity : Activity() {
         openCamera()
     }
 
+    private fun toggleFullRes() {
+        fullResEnabled = !fullResEnabled
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+            .putBoolean(KEY_FULL_RES, fullResEnabled).apply()
+        toast(if (fullResEnabled) "Full resolution" else "Standard resolution")
+        closeCameraDeviceOnly()
+        openCamera()
+    }
+
     private fun adjustEv(steps: Int) {
         val range = currentLens?.characteristics
             ?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE) ?: return
@@ -530,7 +561,9 @@ class MainActivity : Activity() {
             buildLensChips()
         }
         val lens = currentLens ?: return
-        setupReaders(lens)
+        captureAttempts = buildCaptureAttempts(lens)
+        attemptIndex = 0
+        setupReaders(lens, captureAttempts.first())
         try {
             manager.openCamera(lens.logicalId, object : CameraDevice.StateCallback() {
                 override fun onOpened(device: CameraDevice) {
@@ -556,18 +589,134 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun setupReaders(lens: Lens) {
+    /**
+     * All output sizes a lens exposes for [format], standard plus
+     * high-resolution. Samsung's standard map usually only lists the binned
+     * ~12MP size; the full 50MP-class sensor size hides in
+     * getHighResolutionOutputSizes and, on API 31+, the maximum-resolution
+     * stream configuration map. Physical-lens characteristics are used as-is,
+     * so ultrawide/tele report their own true maximums.
+     */
+    private fun outputSizes(lens: Lens, format: Int, includeHighRes: Boolean): List<Size> {
+        val sizes = linkedSetOf<Size>()
+        val maps = mutableListOf<StreamConfigurationMap>()
+        lens.characteristics
+            .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            ?.let { maps.add(it) }
+        if (includeHighRes && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                lens.characteristics.get(
+                    CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION
+                )?.let { maps.add(it) }
+            } catch (_: Exception) {
+            }
+        }
+        for (map in maps) {
+            try {
+                map.getOutputSizes(format)?.let { sizes.addAll(it) }
+            } catch (_: Exception) {
+            }
+            if (includeHighRes) {
+                try {
+                    map.getHighResolutionOutputSizes(format)?.let { sizes.addAll(it) }
+                } catch (_: Exception) {
+                }
+            }
+        }
+        return sizes.toList()
+    }
+
+    private fun largestSize(sizes: List<Size>): Size? =
+        sizes.maxByOrNull { it.width.toLong() * it.height }
+
+    /** Binned/standard size: largest at or under ~16MP (the old behavior). */
+    private fun standardSize(sizes: List<Size>): Size? {
+        if (sizes.isEmpty()) return null
+        val sorted = sizes.sortedByDescending { it.width.toLong() * it.height }
+        return sorted.firstOrNull { it.width.toLong() * it.height <= 16_000_000L }
+            ?: sorted.last()
+    }
+
+    private fun megapixels(size: Size?): Int =
+        if (size == null) 0
+        else (size.width.toLong() * size.height / 1_000_000.0).roundToInt()
+
+    private fun rawCapable(lens: Lens): Boolean {
+        val capabilities = lens.characteristics
+            .get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.toList().orEmpty()
+        return capabilities.contains(
+            CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW
+        ) && outputSizes(lens, ImageFormat.RAW_SENSOR, includeHighRes = true).isNotEmpty()
+    }
+
+    /**
+     * Fallback ladder, best first. Full-res stream combos are exactly what
+     * Samsung HALs love to refuse, so every rung down is a real, working
+     * configuration and the status line says which rung we landed on —
+     * the UI never claims 50MP it did not get.
+     */
+    private fun buildCaptureAttempts(lens: Lens): List<CaptureAttempt> {
+        val jpegAll = outputSizes(lens, ImageFormat.JPEG, includeHighRes = true)
+        val jpegStandard = outputSizes(lens, ImageFormat.JPEG, includeHighRes = false)
+        val rawAll = outputSizes(lens, ImageFormat.RAW_SENSOR, includeHighRes = true)
+        val rawStandard = outputSizes(lens, ImageFormat.RAW_SENSOR, includeHighRes = false)
+
+        val fullJpeg = largestSize(jpegAll) ?: Size(1920, 1440)
+        val stdJpeg = standardSize(jpegStandard) ?: standardSize(jpegAll) ?: fullJpeg
+        val fullRaw = largestSize(rawAll)
+        val stdRaw = standardSize(rawStandard) ?: standardSize(rawAll) ?: fullRaw
+
+        rawSupportedOnLens = rawEnabled && rawCapable(lens)
+        val wantRaw = rawSupportedOnLens
+
+        val attempts = mutableListOf<CaptureAttempt>()
+        fun add(jpeg: Size, raw: Size?, note: String) {
+            val attempt = CaptureAttempt(jpeg, if (wantRaw) raw else null, note)
+            if (attempts.none { it.jpegSize == attempt.jpegSize && it.rawSize == attempt.rawSize }) {
+                attempts.add(attempt)
+            }
+        }
+        if (fullResEnabled) {
+            add(
+                fullJpeg, fullRaw,
+                if (fullJpeg == stdJpeg) "max this lens exposes" else ""
+            )
+            if (wantRaw && stdRaw != null && stdRaw != fullRaw) {
+                add(
+                    fullJpeg, stdRaw,
+                    "full-res RAW refused · RAW ${megapixels(stdRaw)}MP"
+                )
+            }
+            add(
+                stdJpeg, stdRaw,
+                if (stdJpeg != fullJpeg) {
+                    "full-res refused · standard ${megapixels(stdJpeg)}MP"
+                } else ""
+            )
+        } else {
+            add(stdJpeg, stdRaw, "")
+        }
+        if (wantRaw) {
+            // Last rung: some lenses advertise RAW but refuse every combo.
+            add(stdJpeg, null, "RAW refused on this lens · JPG only")
+        }
+        return attempts
+    }
+
+    private fun setupReaders(lens: Lens, attempt: CaptureAttempt) {
         jpegReader?.close()
         rawReader?.close()
         jpegReader = null
         rawReader = null
+        sessionJpegSize = attempt.jpegSize
+        sessionRawSize = attempt.rawSize
+        sessionNote = attempt.note
+        sessionHasRaw = false
 
-        val map = lens.characteristics
-            .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-        val jpegSizes = map?.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty()
-        val jpegSize = chooseJpegSize(jpegSizes)
+        // maxImages 2: one frame being written while the HAL fills the next.
+        // At 50MP a RAW buffer is ~100MB of gralloc, so no more than that.
         jpegReader = ImageReader.newInstance(
-            jpegSize.width, jpegSize.height, ImageFormat.JPEG, 2
+            attempt.jpegSize.width, attempt.jpegSize.height, ImageFormat.JPEG, 2
         ).apply {
             setOnImageAvailableListener({ reader ->
                 val image = reader.acquireNextImage() ?: return@setOnImageAvailableListener
@@ -575,17 +724,10 @@ class MainActivity : Activity() {
             }, cameraHandler)
         }
 
-        val rawSizes = map?.getOutputSizes(ImageFormat.RAW_SENSOR)?.toList().orEmpty()
-        val capabilities = lens.characteristics
-            .get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.toList().orEmpty()
-        rawSupportedOnLens = rawEnabled && rawSizes.isNotEmpty() &&
-            capabilities.contains(
-                CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW
-            )
-        if (rawSupportedOnLens) {
-            val rawSize = rawSizes.maxByOrNull { it.width.toLong() * it.height }!!
+        if (attempt.rawSize != null) {
             rawReader = ImageReader.newInstance(
-                rawSize.width, rawSize.height, ImageFormat.RAW_SENSOR, 2
+                attempt.rawSize.width, attempt.rawSize.height,
+                ImageFormat.RAW_SENSOR, 2
             ).apply {
                 setOnImageAvailableListener({ reader ->
                     val image = reader.acquireNextImage() ?: return@setOnImageAvailableListener
@@ -600,14 +742,6 @@ class MainActivity : Activity() {
         updateRawBadge()
     }
 
-    private fun chooseJpegSize(sizes: List<Size>): Size {
-        if (sizes.isEmpty()) return Size(1920, 1440)
-        // Largest 4:3-ish size up to ~16MP: full quality without silly files.
-        val sorted = sizes.sortedByDescending { it.width.toLong() * it.height }
-        return sorted.firstOrNull { it.width.toLong() * it.height <= 16_000_000L }
-            ?: sorted.last()
-    }
-
     private fun choosePreviewSize(lens: Lens): Size {
         val map = lens.characteristics
             .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
@@ -618,11 +752,13 @@ class MainActivity : Activity() {
         // Preview sizes are landscape-native; match the portrait view aspect flipped.
         val targetRatio = viewH.toFloat() / viewW.toFloat()
         return sizes
-            .filter { it.width <= 1920 && it.height <= 1920 }
+            .filter { it.width <= 2560 && it.height <= 2560 }
             .minByOrNull {
                 val ratio = it.width.toFloat() / it.height.toFloat()
-                kotlin.math.abs(ratio - targetRatio) +
-                    kotlin.math.abs(it.width - 1440) / 4000f
+                // Aspect match first, then prefer the largest preview the
+                // panel can actually show (full hardware, no upscale blur).
+                kotlin.math.abs(ratio - targetRatio) * 4f +
+                    kotlin.math.abs(it.width - 1920) / 4000f
             } ?: sizes.first()
     }
 
@@ -634,18 +770,30 @@ class MainActivity : Activity() {
         texture.setDefaultBufferSize(previewSize.width, previewSize.height)
         configureTransform(previewView.width, previewView.height)
         val previewSurface = Surface(texture)
+        tryAttempt(device, lens, previewSurface)
+    }
 
-        val wantRaw = rawSupportedOnLens && rawReader != null
-        createSessionInternal(device, lens, previewSurface, wantRaw) { success ->
-            if (!success && wantRaw) {
-                // Some Samsung lenses advertise RAW but refuse the stream combo.
-                // Fall back to clean JPEG only and say so in the UI.
-                sessionHasRaw = false
-                mainHandler.post {
-                    toast("RAW stream refused on this lens — clean JPEG only")
-                    updateRawBadge()
+    private fun tryAttempt(
+        device: CameraDevice,
+        lens: Lens,
+        previewSurface: Surface
+    ) {
+        val attempt = captureAttempts.getOrNull(attemptIndex) ?: return
+        createSessionInternal(device, lens, previewSurface, attempt) { success ->
+            if (success) return@createSessionInternal
+            // HAL refused this stream combo (classic Samsung full-res move).
+            // Step down the ladder and rebuild readers at the smaller sizes.
+            if (attemptIndex + 1 < captureAttempts.size) {
+                attemptIndex++
+                val next = captureAttempts[attemptIndex]
+                Log.w(TAG, "Session refused, falling back: ${next.note}")
+                setupReaders(lens, next)
+                if (next.note.isNotEmpty()) {
+                    mainHandler.post { toast(next.note) }
                 }
-                createSessionInternal(device, lens, previewSurface, false) { }
+                tryAttempt(device, lens, previewSurface)
+            } else {
+                mainHandler.post { toast("Camera session failed on this lens") }
             }
         }
     }
@@ -654,7 +802,7 @@ class MainActivity : Activity() {
         device: CameraDevice,
         lens: Lens,
         previewSurface: Surface,
-        withRaw: Boolean,
+        attempt: CaptureAttempt,
         onResult: (Boolean) -> Unit
     ) {
         val outputs = mutableListOf<OutputConfiguration>()
@@ -665,7 +813,7 @@ class MainActivity : Activity() {
         }
         outputs.add(output(previewSurface))
         jpegReader?.surface?.let { outputs.add(output(it)) }
-        if (withRaw) rawReader?.surface?.let { outputs.add(output(it)) }
+        if (attempt.rawSize != null) rawReader?.surface?.let { outputs.add(output(it)) }
 
         val sessionConfig = SessionConfiguration(
             SessionConfiguration.SESSION_REGULAR,
@@ -674,7 +822,7 @@ class MainActivity : Activity() {
             object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(session: CameraCaptureSession) {
                     captureSession = session
-                    sessionHasRaw = withRaw
+                    sessionHasRaw = attempt.rawSize != null
                     updateRawBadge()
                     startPreview()
                     onResult(true)
@@ -690,12 +838,18 @@ class MainActivity : Activity() {
         } catch (e: CameraAccessException) {
             Log.e(TAG, "createCaptureSession failed", e)
             onResult(false)
+        } catch (e: IllegalArgumentException) {
+            // Some HALs throw instead of calling onConfigureFailed for
+            // unsupported full-res combos. Same ladder step down.
+            Log.e(TAG, "createCaptureSession rejected combo", e)
+            onResult(false)
         }
     }
 
     private fun updateRawBadge() {
         mainHandler.post {
-            val rawOn = sessionHasRaw || (rawEnabled && rawSupportedOnLens)
+            val rawOn = sessionHasRaw || (rawEnabled && rawSupportedOnLens &&
+                sessionRawSize != null)
             rawBadge.text = if (rawOn) "RAW" else "RAW OFF"
             rawBadge.setTextColor(
                 getColor(if (rawOn) R.color.accent else R.color.text_secondary)
@@ -703,17 +857,31 @@ class MainActivity : Activity() {
             rawBadge.setBackgroundResource(
                 if (rawOn) R.drawable.bg_raw_pill else R.drawable.bg_raw_pill_off
             )
+
+            // iOS 48MP-style pill: shows the MP this session will actually
+            // capture at, yellow when full resolution is armed.
+            val jpegMp = megapixels(sessionJpegSize)
+            resPill.text = if (jpegMp > 0) "${jpegMp}MP" else "MP"
+            resPill.setTextColor(
+                getColor(
+                    if (fullResEnabled) R.color.accent else R.color.text_secondary
+                )
+            )
+            resPill.setBackgroundResource(
+                if (fullResEnabled) R.drawable.bg_raw_pill
+                else R.drawable.bg_raw_pill_off
+            )
+
             val lens = currentLens
             statusText.text = if (lens == null) "" else {
-                val mp = jpegReader?.let {
-                    (it.width.toLong() * it.height / 1_000_000f)
-                } ?: 0f
                 val rawNote = when {
-                    sessionHasRaw -> "RAW + JPG"
+                    sessionHasRaw -> "RAW ${megapixels(sessionRawSize)}MP + JPG"
                     !rawEnabled -> "JPG only"
                     else -> "JPG only · no RAW on this lens"
                 }
-                String.format(Locale.US, "%.0fMP · %s · no Samsung AI", mp, rawNote)
+                val base = "${lens.label} · ${jpegMp}MP · $rawNote"
+                if (sessionNote.isEmpty()) "$base · no Samsung AI"
+                else "$base · $sessionNote"
             }
         }
     }
@@ -776,6 +944,26 @@ class MainActivity : Activity() {
         builder.set(
             CaptureRequest.TONEMAP_MODE,
             CaptureRequest.TONEMAP_MODE_FAST
+        )
+    }
+
+    /** Optical stabilization on, when the lens hardware has it. */
+    private fun applyHardware(builder: CaptureRequest.Builder) {
+        val oisModes = currentLens?.characteristics
+            ?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+        if (oisModes != null && oisModes.contains(
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+            )
+        ) {
+            builder.set(
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+            )
+        }
+        // No electronic video stabilization smearing stills.
+        builder.set(
+            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
         )
     }
 
@@ -864,6 +1052,7 @@ class MainActivity : Activity() {
             val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
             builder.addTarget(Surface(texture))
             applyCleanProcessing(builder)
+            applyHardware(builder)
             applyExposureAndFocus(builder)
             session.setRepeatingRequest(builder.build(), null, cameraHandler)
         } catch (e: CameraAccessException) {
@@ -926,6 +1115,7 @@ class MainActivity : Activity() {
             val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
             builder.addTarget(Surface(texture))
             applyCleanProcessing(builder)
+            applyHardware(builder)
             applyExposureAndFocus(builder)
             builder.set(CaptureRequest.CONTROL_AF_REGIONS, metering)
             builder.set(CaptureRequest.CONTROL_AE_REGIONS, metering)
@@ -966,6 +1156,7 @@ class MainActivity : Activity() {
             jpegReader?.surface?.let { builder.addTarget(it) }
             if (sessionHasRaw) rawReader?.surface?.let { builder.addTarget(it) }
             applyCleanProcessing(builder)
+            applyHardware(builder)
             applyExposureAndFocus(builder)
             applyFlash(builder)
             builder.set(CaptureRequest.JPEG_QUALITY, 100.toByte())
@@ -1028,18 +1219,38 @@ class MainActivity : Activity() {
         val baseName = captureBaseName
         val settingsSnapshot = pipeline.copy()
         ioExecutor.execute {
-            var bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            // A 50MP ARGB bitmap is ~200MB. Decode/grade/save with explicit
+            // recycling, and if anything runs out of memory, save the camera
+            // JPEG bytes untouched — full resolution, just ungraded. The
+            // shot is never lost.
+            var bitmap: Bitmap? = try {
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            } catch (_: OutOfMemoryError) {
+                null
+            }
             if (bitmap == null) {
+                val uri = MediaStoreSaver.saveJpegBytes(this, bytes, baseName)
                 mainHandler.post {
                     captureInFlight = false
-                    toast("Could not decode capture")
+                    statusText.text = ""
+                    if (uri != null) {
+                        lastPhotoUri = uri
+                        toast("Saved full-res JPG (ungraded — low memory)")
+                    } else {
+                        toast("Save failed")
+                    }
+                    updateRawBadge()
                 }
                 return@execute
             }
-            bitmap = rotateByExif(bitmap, bytes)
+            val rotated = rotateByExif(bitmap, bytes)
+            if (rotated !== bitmap) bitmap.recycle()
+            bitmap = rotated
             val graded = PipelineProcessor.process(bitmap, settingsSnapshot)
+            if (graded !== bitmap) bitmap.recycle()
             val uri = MediaStoreSaver.saveJpeg(this, graded, baseName)
             val thumb = Bitmap.createScaledBitmap(graded, 160, 160, true)
+            graded.recycle()
             mainHandler.post {
                 captureInFlight = false
                 statusText.text = ""
@@ -1495,5 +1706,7 @@ class MainActivity : Activity() {
     companion object {
         private const val TAG = "RawCam"
         private const val REQUEST_CAMERA = 1001
+        private const val PREFS = "rawcam_settings"
+        private const val KEY_FULL_RES = "fullRes"
     }
 }
