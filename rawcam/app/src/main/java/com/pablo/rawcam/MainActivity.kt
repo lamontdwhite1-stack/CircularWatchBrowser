@@ -81,6 +81,7 @@ class MainActivity : Activity() {
     private lateinit var rawBadge: TextView
     private lateinit var resPill: TextView
     private lateinit var statusText: TextView
+    private lateinit var lensNameText: TextView
     private lateinit var controlPanel: ScrollView
     private lateinit var panelTitle: TextView
     private lateinit var panelContent: LinearLayout
@@ -160,6 +161,7 @@ class MainActivity : Activity() {
         rawBadge = findViewById(R.id.rawBadge)
         resPill = findViewById(R.id.resPill)
         statusText = findViewById(R.id.statusText)
+        lensNameText = findViewById(R.id.lensNameText)
         controlPanel = findViewById(R.id.controlPanel)
         panelTitle = findViewById(R.id.panelTitle)
         panelContent = findViewById(R.id.panelContent)
@@ -406,10 +408,10 @@ class MainActivity : Activity() {
                     if (selected) "${r}×" else "$r"
                 }
             }
-            val size = dp(if (selected) 38 else 32)
+            val size = dp(if (selected) 44 else 36)
             val dot = TextView(this).apply {
                 text = label
-                textSize = if (selected) 13f else 11f
+                textSize = if (selected) 14f else 12f
                 gravity = Gravity.CENTER
                 setTextColor(
                     getColor(if (selected) R.color.accent else R.color.text_secondary)
@@ -419,8 +421,8 @@ class MainActivity : Activity() {
                     else R.drawable.bg_zoom_pill
                 )
                 val lp = LinearLayout.LayoutParams(size, size)
-                lp.marginStart = dp(5)
-                lp.marginEnd = dp(5)
+                lp.marginStart = dp(6)
+                lp.marginEnd = dp(6)
                 layoutParams = lp
                 setOnClickListener {
                     if (lens != currentLens) switchLens(lens)
@@ -428,6 +430,40 @@ class MainActivity : Activity() {
             }
             lensRow.addView(dot)
         }
+        updateLensNameLabel(mainFocal)
+    }
+
+    /** Mockup-style lens name under the zoom dots: "MAIN LENS · 24mm". */
+    private fun updateLensNameLabel(mainFocal: Float = 0f) {
+        val lens = currentLens
+        if (lens == null) {
+            lensNameText.text = ""
+            return
+        }
+        if (lens.facing == CameraCharacteristics.LENS_FACING_FRONT) {
+            lensNameText.text = "SELFIE"
+            return
+        }
+        val focal = focalLength(lens.characteristics)
+        val main = mainFocal.takeIf { it > 0f } ?: lenses
+            .filter { it.facing != CameraCharacteristics.LENS_FACING_FRONT }
+            .firstOrNull { it.physicalId == null }
+            ?.let { focalLength(it.characteristics) } ?: 0f
+        val ratio = if (main > 0f && focal > 0f) focal / main else 0f
+        val name = when {
+            ratio <= 0f -> "CAMERA"
+            ratio < 0.8f -> "ULTRAWIDE"
+            ratio < 1.45f -> "MAIN LENS"
+            else -> "TELE"
+        }
+        // 35mm-equivalent from sensor width, for the friendly mm label.
+        val sensorW = lens.characteristics
+            .get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.width ?: 0f
+        val equivMm = if (focal > 0f && sensorW > 0f) {
+            (focal * 36f / sensorW).roundToInt()
+        } else 0
+        lensNameText.text =
+            if (equivMm > 0) "$name · ${equivMm}mm" else name
     }
 
     private fun flipCamera() {
@@ -455,11 +491,11 @@ class MainActivity : Activity() {
             val selected = mode == "PHOTO"
             val label = TextView(this).apply {
                 text = mode
-                textSize = 13f
+                textSize = 12f
                 letterSpacing = 0.04f
                 gravity = Gravity.CENTER
                 setTextColor(
-                    getColor(if (selected) R.color.accent else R.color.text_primary)
+                    getColor(if (selected) R.color.accent else R.color.text_secondary)
                 )
                 if (selected) setTypeface(typeface, android.graphics.Typeface.BOLD)
                 val lp = LinearLayout.LayoutParams(
@@ -872,6 +908,7 @@ class MainActivity : Activity() {
                 else R.drawable.bg_raw_pill_off
             )
 
+            updateLensNameLabel()
             val lens = currentLens
             statusText.text = if (lens == null) "" else {
                 val rawNote = when {
@@ -880,8 +917,9 @@ class MainActivity : Activity() {
                     else -> "JPG only · no RAW on this lens"
                 }
                 val base = "${lens.label} · ${jpegMp}MP · $rawNote"
-                if (sessionNote.isEmpty()) "$base · no Samsung AI"
-                else "$base · $sessionNote"
+                val note = if (sessionNote.isEmpty()) "no Samsung AI"
+                else sessionNote
+                "$base · $note · v1.3"
             }
         }
     }
@@ -1180,9 +1218,9 @@ class MainActivity : Activity() {
                 ) {
                     captureInFlight = false
                     mainHandler.post {
-                        statusText.text = ""
                         toast("Capture failed (${failure.reason})")
                     }
+                    updateRawBadge()
                     startPreview()
                 }
             }, cameraHandler)
