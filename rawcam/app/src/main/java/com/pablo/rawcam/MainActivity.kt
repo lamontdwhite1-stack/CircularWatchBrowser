@@ -71,9 +71,17 @@ class MainActivity : Activity() {
     private data class Lens(
         val logicalId: String,
         val physicalId: String?,
-        val label: String,
         val facing: Int,
-        val characteristics: CameraCharacteristics
+        val characteristics: CameraCharacteristics,
+        // Filled in once, after dedupe, from the identified main lens.
+        // Every UI surface (dot, status line, lens name) reads these same
+        // fields so they can never disagree about which lens is active.
+        var focalMm: Float = 0f,
+        var equivMm: Float = 0f,
+        var isMain: Boolean = false,
+        var dotLabel: String = "",
+        var zoomLabel: String = "",
+        var displayName: String = ""
     )
 
     private lateinit var previewView: TextureView
@@ -325,10 +333,28 @@ class MainActivity : Activity() {
 
     // ------------------------------------------------------------------ lenses
 
+    /**
+     * One entry per real lens.
+     *
+     * Samsung exposes the same physical lens several ways at once: the
+     * logical multi-camera (whose characteristics describe whichever
+     * physical lens it defaults to — on Pablo's Galaxy, the ultrawide),
+     * each physical lens behind it, and sometimes the physical cameras
+     * again as top-level ids. Adding all of those produced five dots
+     * ([1] [1x] [2] [2] [3]) for three lenses, with the logical camera
+     * opened by default while its dot claimed to be 1x.
+     *
+     * So: a logical multi-camera is a container, not a lens — only its
+     * physical lenses are added. Top-level ids already seen as physical
+     * lenses are skipped. Anything still duplicating a kept lens (same
+     * facing, focal length and equivalent focal length) is merged,
+     * keeping the most capable entry.
+     */
     private fun enumerateLenses(manager: CameraManager): List<Lens> {
-        val result = mutableListOf<Lens>()
-        val seenPhysical = mutableSetOf<String>()
+        val candidates = mutableListOf<Lens>()
+        val seenIds = mutableSetOf<String>()
         for (id in manager.cameraIdList) {
+            if (id in seenIds) continue
             val chars = try {
                 manager.getCameraCharacteristics(id)
             } catch (_: Exception) {
@@ -336,77 +362,193 @@ class MainActivity : Activity() {
             }
             val facing = chars.get(CameraCharacteristics.LENS_FACING)
                 ?: CameraCharacteristics.LENS_FACING_BACK
-            result.add(Lens(id, null, lensLabel(chars, facing), facing, chars))
-            seenPhysical.add(id)
-
-            // Physical lenses behind a logical multi-camera (Samsung ultrawide /
-            // tele often live here). Force them via OutputConfiguration.
             val physicalIds = chars.physicalCameraIds ?: emptySet()
+            if (physicalIds.isEmpty()) {
+                seenIds.add(id)
+                candidates.add(Lens(id, null, facing, chars))
+                continue
+            }
+            // Logical multi-camera: add its physical lenses, not itself.
+            var addedPhysical = false
             for (physicalId in physicalIds) {
-                if (physicalId in seenPhysical) continue
+                seenIds.add(physicalId)
                 val physicalChars = try {
                     manager.getCameraCharacteristics(physicalId)
                 } catch (_: Exception) {
                     continue
                 }
-                seenPhysical.add(physicalId)
-                result.add(
-                    Lens(
-                        id, physicalId,
-                        lensLabel(physicalChars, facing), facing, physicalChars
-                    )
-                )
+                candidates.add(Lens(id, physicalId, facing, physicalChars))
+                addedPhysical = true
+            }
+            seenIds.add(id)
+            if (!addedPhysical) {
+                // Physical characteristics unreachable: the logical camera
+                // is still a working camera, keep it as the fallback.
+                candidates.add(Lens(id, null, facing, chars))
             }
         }
-        // Back lenses first (widest to longest), front last.
-        return result.sortedWith(
+
+        for (lens in candidates) {
+            lens.focalMm = focalLength(lens.characteristics)
+            lens.equivMm = equivalentMm(lens.characteristics)
+        }
+
+        val deduped = mutableListOf<Lens>()
+        for (lens in candidates) {
+            val existingIndex = deduped.indexOfFirst { sameLens(it, lens) }
+            if (existingIndex < 0) {
+                deduped.add(lens)
+            } else if (lensScore(lens) > lensScore(deduped[existingIndex])) {
+                deduped[existingIndex] = lens
+            }
+        }
+
+        // Back lenses widest to longest, front last.
+        val sorted = deduped.sortedWith(
             compareBy<Lens> { if (it.facing == CameraCharacteristics.LENS_FACING_FRONT) 1 else 0 }
-                .thenBy { focalLength(it.characteristics) }
+                .thenBy { if (it.equivMm > 0f) it.equivMm else it.focalMm * 5f }
         )
+        assignLensLabels(sorted)
+        return sorted
+    }
+
+    /** Same physical lens exposed two ways? Same facing + focal + equiv. */
+    private fun sameLens(a: Lens, b: Lens): Boolean {
+        if (a.facing != b.facing) return false
+        if (a.physicalId != null && a.physicalId == b.physicalId) return true
+        if (a.focalMm <= 0f || b.focalMm <= 0f) return false
+        val focalRatio = maxOf(a.focalMm, b.focalMm) / minOf(a.focalMm, b.focalMm)
+        if (focalRatio > 1.04f) return false
+        if (a.equivMm > 0f && b.equivMm > 0f) {
+            val equivRatio = maxOf(a.equivMm, b.equivMm) / minOf(a.equivMm, b.equivMm)
+            if (equivRatio > 1.04f) return false
+        }
+        return true
+    }
+
+    /** When merging duplicates, keep the entry that can do the most. */
+    private fun lensScore(lens: Lens): Int {
+        var score = 0
+        if (lens.physicalId != null) score += 4
+        val caps = lens.characteristics
+            .get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.toList().orEmpty()
+        if (caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)) {
+            score += 2
+        }
+        if (caps.contains(
+                CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR
+            )
+        ) {
+            score += 1
+        }
+        return score
     }
 
     private fun focalLength(chars: CameraCharacteristics): Float =
         chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
             ?.firstOrNull() ?: 0f
 
-    private fun lensLabel(chars: CameraCharacteristics, facing: Int): String {
-        if (facing == CameraCharacteristics.LENS_FACING_FRONT) return "SELFIE"
+    /** 35mm-equivalent focal length from sensor width; 0 if unknown. */
+    private fun equivalentMm(chars: CameraCharacteristics): Float {
         val focal = focalLength(chars)
-        // Rough 35mm-equivalent guess from focal length for a friendly label.
-        return when {
-            focal <= 0f -> "CAM"
-            focal < 2.6f -> "0.6x"
-            focal < 5.5f -> "1x"
-            focal < 9f -> "2x"
-            focal < 14f -> "3x"
-            else -> "5x"
+        val sensorW = chars
+            .get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.width ?: 0f
+        return if (focal > 0f && sensorW > 0f) focal * 36f / sensorW else 0f
+    }
+
+    private fun backLenses(): List<Lens> = lenses.filter {
+        it.facing != CameraCharacteristics.LENS_FACING_FRONT
+    }
+
+    /** Main = back lens closest to 24mm-equivalent, never just "first". */
+    private fun mainLens(): Lens? =
+        backLenses().firstOrNull { it.isMain } ?: backLenses().minByOrNull {
+            val equiv = if (it.equivMm > 0f) it.equivMm else it.focalMm * 5f
+            kotlin.math.abs(ln(equiv / 24f))
+        }
+
+    /**
+     * Single source of truth for lens identity: identify main, then give
+     * every lens its dot label, status zoom label and display name from
+     * its ratio to main. Ratios use equivalent focal length (field of
+     * view), falling back to raw focal length.
+     */
+    private fun assignLensLabels(all: List<Lens>) {
+        val back = all.filter {
+            it.facing != CameraCharacteristics.LENS_FACING_FRONT
+        }
+        val main = back.minByOrNull {
+            val equiv = if (it.equivMm > 0f) it.equivMm else it.focalMm * 5f
+            if (equiv > 0f) kotlin.math.abs(ln(equiv / 24f)) else Float.MAX_VALUE
+        }
+        for (lens in all) {
+            lens.isMain = lens === main
+            if (lens.facing == CameraCharacteristics.LENS_FACING_FRONT) {
+                lens.dotLabel = ""
+                lens.zoomLabel = "SELFIE"
+                lens.displayName = "SELFIE"
+                continue
+            }
+            val ratio = zoomRatio(lens, main)
+            lens.displayName = when {
+                lens.isMain -> "MAIN LENS"
+                ratio in 0.01f..0.8f -> "ULTRAWIDE"
+                ratio > 1.05f -> "TELE"
+                ratio > 0f -> "WIDE"
+                else -> "CAMERA"
+            }
+        }
+        // Dot labels: .6 / 1 / 2 / 3. If two lenses would round to the
+        // same integer, both get one decimal so dots stay distinct.
+        val ratios = back.associateWith { zoomRatio(it, main) }
+        val roundedCounts = ratios.values
+            .filter { it >= 0.95f }
+            .groupingBy { it.roundToInt() }
+            .eachCount()
+        for (lens in back) {
+            val ratio = ratios[lens] ?: 0f
+            lens.dotLabel = when {
+                lens.isMain -> "1"
+                ratio <= 0f -> "?"
+                ratio < 0.95f ->
+                    String.format(Locale.US, ".%d", (ratio * 10).roundToInt())
+                (roundedCounts[ratio.roundToInt()] ?: 0) > 1 ->
+                    String.format(Locale.US, "%.1f", ratio)
+                else -> ratio.roundToInt().toString()
+            }
+            lens.zoomLabel = when {
+                lens.isMain -> "1×"
+                ratio <= 0f -> "CAM"
+                ratio < 0.95f ->
+                    String.format(Locale.US, "%.1f×", ratio)
+                (roundedCounts[ratio.roundToInt()] ?: 0) > 1 ->
+                    String.format(Locale.US, "%.1f×", ratio)
+                else -> "${ratio.roundToInt()}×"
+            }
         }
     }
 
-    /** iOS zoom dots: .5 / 1× / 2 / 5 pills from focal length vs main lens. */
+    private fun zoomRatio(lens: Lens, main: Lens?): Float {
+        if (main == null) return 0f
+        if (lens === main) return 1f
+        return if (lens.equivMm > 0f && main.equivMm > 0f) {
+            lens.equivMm / main.equivMm
+        } else if (lens.focalMm > 0f && main.focalMm > 0f) {
+            lens.focalMm / main.focalMm
+        } else {
+            0f
+        }
+    }
+
+    /** iOS zoom dots: one per real back lens, selected = currentLens. */
     private fun buildLensChips() {
         lensRow.removeAllViews()
-        val backLenses = lenses.filter {
-            it.facing != CameraCharacteristics.LENS_FACING_FRONT
-        }
-        val mainFocal = backLenses.firstOrNull { it.physicalId == null }
-            ?.let { focalLength(it.characteristics) }
-            ?.takeIf { it > 0f }
-            ?: backLenses.map { focalLength(it.characteristics) }
-                .filter { it > 0f }.sorted().getOrNull(1)
-            ?: 0f
-        for (lens in backLenses) {
-            val selected = lens == currentLens
-            val focal = focalLength(lens.characteristics)
-            val ratio = if (mainFocal > 0f && focal > 0f) focal / mainFocal else 0f
-            val label = when {
-                ratio <= 0f -> lens.label
-                ratio < 0.95f -> String.format(Locale.US, ".%d", (ratio * 10).roundToInt())
-                ratio < 1.45f -> if (selected) "1×" else "1"
-                else -> {
-                    val r = ratio.roundToInt()
-                    if (selected) "${r}×" else "$r"
-                }
+        for (lens in backLenses()) {
+            val selected = lens === currentLens
+            val label = if (selected && !lens.dotLabel.endsWith("×")) {
+                lens.dotLabel + "×"
+            } else {
+                lens.dotLabel
             }
             val size = dp(if (selected) 44 else 36)
             val dot = TextView(this).apply {
@@ -425,53 +567,35 @@ class MainActivity : Activity() {
                 lp.marginEnd = dp(6)
                 layoutParams = lp
                 setOnClickListener {
-                    if (lens != currentLens) switchLens(lens)
+                    if (lens !== currentLens) switchLens(lens)
                 }
             }
             lensRow.addView(dot)
         }
-        updateLensNameLabel(mainFocal)
+        updateLensNameLabel()
     }
 
     /** Mockup-style lens name under the zoom dots: "MAIN LENS · 24mm". */
-    private fun updateLensNameLabel(mainFocal: Float = 0f) {
+    private fun updateLensNameLabel() {
         val lens = currentLens
         if (lens == null) {
             lensNameText.text = ""
             return
         }
-        if (lens.facing == CameraCharacteristics.LENS_FACING_FRONT) {
-            lensNameText.text = "SELFIE"
-            return
+        val equivMm = lens.equivMm.roundToInt()
+        lensNameText.text = if (equivMm > 0 &&
+            lens.facing != CameraCharacteristics.LENS_FACING_FRONT
+        ) {
+            "${lens.displayName} · ${equivMm}mm"
+        } else {
+            lens.displayName
         }
-        val focal = focalLength(lens.characteristics)
-        val main = mainFocal.takeIf { it > 0f } ?: lenses
-            .filter { it.facing != CameraCharacteristics.LENS_FACING_FRONT }
-            .firstOrNull { it.physicalId == null }
-            ?.let { focalLength(it.characteristics) } ?: 0f
-        val ratio = if (main > 0f && focal > 0f) focal / main else 0f
-        val name = when {
-            ratio <= 0f -> "CAMERA"
-            ratio < 0.8f -> "ULTRAWIDE"
-            ratio < 1.45f -> "MAIN LENS"
-            else -> "TELE"
-        }
-        // 35mm-equivalent from sensor width, for the friendly mm label.
-        val sensorW = lens.characteristics
-            .get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.width ?: 0f
-        val equivMm = if (focal > 0f && sensorW > 0f) {
-            (focal * 36f / sensorW).roundToInt()
-        } else 0
-        lensNameText.text =
-            if (equivMm > 0) "$name · ${equivMm}mm" else name
     }
 
     private fun flipCamera() {
         val current = currentLens ?: return
         if (current.facing == CameraCharacteristics.LENS_FACING_FRONT) {
-            val back = lastBackLens ?: lenses.firstOrNull {
-                it.facing != CameraCharacteristics.LENS_FACING_FRONT
-            }
+            val back = lastBackLens ?: mainLens()
             if (back != null) switchLens(back)
         } else {
             lastBackLens = current
@@ -591,9 +715,8 @@ class MainActivity : Activity() {
                 toast("No cameras found")
                 return
             }
-            currentLens = lenses.firstOrNull {
-                it.facing == CameraCharacteristics.LENS_FACING_BACK && it.physicalId == null
-            } ?: lenses.first()
+            // Open on the main lens (~24mm), never the ultrawide.
+            currentLens = mainLens() ?: lenses.first()
             buildLensChips()
         }
         val lens = currentLens ?: return
@@ -791,10 +914,16 @@ class MainActivity : Activity() {
             .filter { it.width <= 2560 && it.height <= 2560 }
             .minByOrNull {
                 val ratio = it.width.toFloat() / it.height.toFloat()
-                // Aspect match first, then prefer the largest preview the
-                // panel can actually show (full hardware, no upscale blur).
-                kotlin.math.abs(ratio - targetRatio) * 4f +
-                    kotlin.math.abs(it.width - 1920) / 4000f
+                // Aspect match dominates (a mismatched buffer is what
+                // stretched the preview wide); then prefer a buffer whose
+                // long side covers the view height without going silly.
+                val aspectScore = kotlin.math.abs(ln(ratio / targetRatio)) * 3f
+                val resScore = if (it.width < viewH) {
+                    (viewH - it.width).toFloat() / viewH
+                } else {
+                    (it.width - viewH).toFloat() / 8000f
+                }
+                aspectScore + resScore
             } ?: sizes.first()
     }
 
@@ -916,10 +1045,10 @@ class MainActivity : Activity() {
                     !rawEnabled -> "JPG only"
                     else -> "JPG only · no RAW on this lens"
                 }
-                val base = "${lens.label} · ${jpegMp}MP · $rawNote"
+                val base = "${lens.zoomLabel} · ${jpegMp}MP · $rawNote"
                 val note = if (sessionNote.isEmpty()) "no Samsung AI"
                 else sessionNote
-                "$base · $note · v1.3"
+                "$base · $note · v1.4"
             }
         }
     }
@@ -1402,12 +1531,23 @@ class MainActivity : Activity() {
             matrix.postScale(scale, scale, centerX, centerY)
             matrix.postRotate((90 * (rotation - 2)).toFloat(), centerX, centerY)
         } else {
-            // Portrait: center-crop the landscape buffer into the portrait view.
-            val scale = maxOf(
-                viewWidth.toFloat() / previewSize.height,
-                viewHeight.toFloat() / previewSize.width
-            )
-            matrix.postScale(scale, scale, centerX, centerY)
+            // Portrait: TextureView stretches the buffer to fill the view,
+            // so a uniform scale cannot fix aspect — a 4:3 buffer in a
+            // taller view renders wide-stretched. Correct by scaling one
+            // axis so the displayed image keeps the sensor aspect and
+            // center-crops the overflow, like iPhone.
+            val imageAspect = previewSize.height.toFloat() / previewSize.width
+            val viewAspect = viewWidth.toFloat() / viewHeight
+            if (viewAspect > imageAspect) {
+                // View is wider than the image: crop top/bottom.
+                matrix.postScale(1f, viewAspect / imageAspect, centerX, centerY)
+            } else {
+                // View is narrower than the image: crop left/right.
+                matrix.postScale(imageAspect / viewAspect, 1f, centerX, centerY)
+            }
+            if (rotation == Surface.ROTATION_180) {
+                matrix.postRotate(180f, centerX, centerY)
+            }
         }
         previewView.setTransform(matrix)
     }
